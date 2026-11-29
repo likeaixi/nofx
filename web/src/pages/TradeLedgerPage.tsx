@@ -5,6 +5,7 @@ import { api } from '../lib/api'
 import { useLanguage } from '../contexts/LanguageContext'
 import {
   mergeLedgerRows,
+  entryLeverage,
   filterLedger,
   ledgerStats,
   ledgerCSV,
@@ -606,7 +607,8 @@ function Ledger({
             <tbody>
               {pageRows.map((p) => {
                 const qty = p.entry_quantity || p.quantity
-                const margin = (qty * p.entry_price) / p.leverage
+                const leverage = entryLeverage(p)
+                const margin = leverage ? (qty * p.entry_price) / leverage : 0
                 return (
                   <tr key={p.id}>
                     <td>{time(p.exit_time)}</td>
@@ -622,7 +624,18 @@ function Ledger({
                     <td>{num(p.exit_price, 8)}</td>
                     <td>{num(qty, 8)}</td>
                     <td>${num(qty * p.entry_price)}</td>
-                    <td>{num(p.leverage)}×</td>
+                    <td
+                      title={
+                        leverage == null
+                          ? tr(
+                              '开仓成交未记录杠杆',
+                              'Entry leverage was not recorded'
+                            )
+                          : undefined
+                      }
+                    >
+                      {leverage == null ? '—' : `${num(leverage)}×`}
+                    </td>
                     <td title={missing}>—</td>
                     <td title={missing}>—</td>
                     <td className={color(p.realized_pnl)}>

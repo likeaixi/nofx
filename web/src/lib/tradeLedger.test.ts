@@ -85,3 +85,22 @@ it('keeps a shifted page boundary and updates records without duplicates', () =>
       ?.fee
   ).toBe(15)
 })
+
+it('leaves reconstructed leverage blank and preserves reported leverage', () => {
+  const reconstructed = {
+    ...rows[0],
+    source: 'sync',
+    exchange_position_id: 'sync_BTCUSDT_LONG_1',
+    leverage: 1,
+  }
+  const leverageCell = (p: HistoricalPosition) =>
+    ledgerCSV([p]).split('\r\n')[1].split(',')[8]
+  expect(leverageCell(reconstructed)).toBe('""')
+  expect(
+    leverageCell({
+      ...reconstructed,
+      exchange_position_id: 'venue-position-id',
+    })
+  ).toBe('"1"')
+  expect(leverageCell({ ...reconstructed, leverage: 10 })).toBe('"10"')
+})

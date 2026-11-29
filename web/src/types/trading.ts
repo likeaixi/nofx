@@ -200,6 +200,8 @@ export interface TraderConfigData {
 
 // Position History Types
 export interface HistoricalPosition {
+  source?: string
+  exchange_position_id?: string
   id: number
   trader_id: string
   exchange_id: string

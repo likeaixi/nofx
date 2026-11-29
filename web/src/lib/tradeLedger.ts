@@ -6,6 +6,17 @@ export interface LedgerFilter {
   since: number
   hideReconciled: boolean
 }
+// PositionBuilder creates these IDs and writes 1 when the fill has no leverage.
+export function entryLeverage(p: HistoricalPosition): number | null {
+  if (!Number.isFinite(p.leverage) || p.leverage <= 0) return null
+  if (
+    p.leverage === 1 &&
+    p.source === 'sync' &&
+    p.exchange_position_id === `sync_${p.symbol}_${p.side}_${p.entry_time}`
+  )
+    return null
+  return p.leverage
+}
 export const netPnl = (p: HistoricalPosition) => p.realized_pnl - p.fee
 export function filterLedger(rows: HistoricalPosition[], f: LedgerFilter) {
   return rows.filter(
@@ -74,7 +85,7 @@ export function ledgerCSV(rows: HistoricalPosition[]) {
         p.entry_price,
         p.exit_price,
         p.entry_quantity || p.quantity,
-        p.leverage,
+        entryLeverage(p),
         p.realized_pnl,
         p.fee,
         netPnl(p),
