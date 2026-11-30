@@ -44,10 +44,15 @@ type Event struct {
 	Symbol, BaseAsset, QuoteAsset, Side, PositionSide string
 	ExecutedQty, AvgPrice                             decimal.Decimal
 	OrderTime, OrderUpdateTime                        int64
+	SameTimeIndex                                     int `json:",omitempty"`
 }
 
 func (e Event) Key() string {
-	return fmt.Sprintf("%s/%d/%s/%s", e.Symbol, e.OrderTime, e.Side, e.PositionSide)
+	key := fmt.Sprintf("%s/%d/%s/%s", e.Symbol, e.OrderTime, e.Side, e.PositionSide)
+	if e.SameTimeIndex > 0 {
+		return fmt.Sprintf("%s/peer/%d", key, e.SameTimeIndex)
+	}
+	return key
 }
 func (e Event) Fingerprint() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%s/%s/%s/%s", e.Key(), e.OrderUpdateTime, e.ExecutedQty, e.AvgPrice, e.BaseAsset, e.QuoteAsset))))
@@ -161,9 +166,36 @@ func (c *Client) page(ctx context.Context, n int) ([]Event, error) {
 		}
 		q, _ := decimal.NewFromString(string(r.ExecutedQty))
 		p, _ := decimal.NewFromString(string(r.AvgPrice))
-		events = append(events, Event{r.Symbol, r.BaseAsset, r.QuoteAsset, r.Side, r.PositionSide, q, p, r.OrderTime, r.OrderUpdateTime})
+		events = append(events, Event{r.Symbol, r.BaseAsset, r.QuoteAsset, r.Side, r.PositionSide, q, p, r.OrderTime, r.OrderUpdateTime, 0})
+	}
+	if err := identifyPagePeers(events); err != nil {
+		return nil, err
 	}
 	return events, nil
+}
+
+// Only disambiguate fills co-observed in one response. A repeated legacy
+// identity across pages still fails the caller's pagination consistency check.
+func identifyPagePeers(events []Event) error {
+	groups := make(map[string][]int)
+	for i, e := range events {
+		groups[e.Key()] = append(groups[e.Key()], i)
+	}
+	for _, indexes := range groups {
+		if len(indexes) < 2 {
+			continue
+		}
+		sort.Slice(indexes, func(i, j int) bool { return events[indexes[i]].AvgPrice.LessThan(events[indexes[j]].AvgPrice) })
+		first := events[indexes[0]]
+		for rank, i := range indexes {
+			e := &events[i]
+			if e.OrderUpdateTime != first.OrderUpdateTime || e.BaseAsset != first.BaseAsset || e.QuoteAsset != first.QuoteAsset || (rank > 0 && e.AvgPrice.Equal(events[indexes[rank-1]].AvgPrice)) {
+				return errors.New("ambiguous lead identity within history page")
+			}
+			e.SameTimeIndex = rank
+		}
+	}
+	return nil
 }
 
 // Snapshot requires the prior page head to remain visible before exposing any
