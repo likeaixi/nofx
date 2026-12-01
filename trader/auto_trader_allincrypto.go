@@ -132,10 +132,11 @@ func (at *AutoTrader) runCopyCycles(runner *allincrypto.Runner) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		var err error
+		var resumed bool
 		if full {
 			err = runner.Poll(ctx)
 		} else {
-			err = runner.Reconcile(ctx)
+			resumed, err = runner.ReconcileAndContinue(ctx)
 		}
 		if full {
 			if reportErr := runner.RecordRuntimeStatus(err, false); reportErr != nil {
@@ -144,7 +145,7 @@ func (at *AutoTrader) runCopyCycles(runner *allincrypto.Runner) error {
 		}
 		at.runtimeHealthMu.Lock()
 		defer at.runtimeHealthMu.Unlock()
-		if full || err != nil {
+		if full || resumed || err != nil {
 			at.tradingCheckedAt = time.Now().UTC()
 			at.tradingBlocked = err != nil
 			at.tradingError = ""

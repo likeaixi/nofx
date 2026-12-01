@@ -49,6 +49,7 @@ type Runner struct {
 	venue                   Venue
 	markets                 Markets
 	now                     func() time.Time
+	resumeBacklog           bool // accessed only by the serial copy cycle loop
 }
 
 func New(db *gorm.DB, id, account string, source Source, venue Venue, markets Markets) (*Runner, error) {
@@ -76,6 +77,7 @@ func targetSymbol(venue string, e binancecopy.Event) (string, error) {
 	return "", errors.New("unsupported target venue")
 }
 func (r *Runner) Poll(ctx context.Context) error {
+	r.resumeBacklog = false
 	if err := r.prepareSourcePeriod(ctx); err != nil {
 		return err
 	}
@@ -105,9 +107,10 @@ func (r *Runner) Poll(ctx context.Context) error {
 			return errors.Join(reconcileErr, err)
 		}
 		if reconcileErr != nil {
+			r.resumeBacklog = s.Pending != nil || len(s.Waiting) > 0
 			return reconcileErr
 		}
-		batch, err = r.sourceLedgerBacklog(s)
+		return r.processLedgerBacklog(ctx, s)
 	} else {
 		if reconcileErr != nil {
 			return reconcileErr
@@ -118,6 +121,44 @@ func (r *Runner) Poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return r.processBatch(ctx, s, batch)
+}
+
+// Only continue a verified journal batch interrupted by an outstanding target
+// workflow. A failed source poll revokes permission until a later successful sync.
+func (r *Runner) processLedgerBacklog(ctx context.Context, s *state) error {
+	r.resumeBacklog = false
+	batch, err := r.sourceLedgerBacklog(s)
+	if err != nil {
+		return err
+	}
+	err = r.processBatch(ctx, s, batch)
+	if err != nil && (s.Pending != nil || len(s.Waiting) > 0) && s.SourceFault == "" {
+		r.resumeBacklog = true
+	}
+	return err
+}
+
+func (r *Runner) ReconcileAndContinue(ctx context.Context) (bool, error) {
+	s, err := r.load()
+	if err != nil {
+		return false, err
+	}
+	if err = r.reconcile(ctx, s); err != nil {
+		return false, err
+	}
+	if !r.resumeBacklog || (r.Stopping != nil && r.Stopping()) {
+		return false, nil
+	}
+	if s.SourceFault != "" || s.LedgerBaseline <= 0 || s.LedgerBaseline != r.ConfirmedSourceBaseline.UnixMilli() {
+		r.resumeBacklog = false
+		return false, errors.New("cannot continue an unverified source ledger")
+	}
+	return true, r.processLedgerBacklog(ctx, s)
+}
+
+func (r *Runner) processBatch(ctx context.Context, s *state, batch binancecopy.Snapshot) error {
+	var err error
 	if s.Head == "" {
 		if _, err = r.source.Balance(ctx); err != nil {
 			return err
@@ -158,6 +199,9 @@ func (r *Runner) Poll(ctx context.Context) error {
 		}
 	}
 	for _, e := range fresh {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if r.Stopping != nil && r.Stopping() {
 			return nil
 		}
