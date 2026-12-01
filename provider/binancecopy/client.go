@@ -168,29 +168,45 @@ func (c *Client) page(ctx context.Context, n int) ([]Event, error) {
 		p, _ := decimal.NewFromString(string(r.AvgPrice))
 		events = append(events, Event{r.Symbol, r.BaseAsset, r.QuoteAsset, r.Side, r.PositionSide, q, p, r.OrderTime, r.OrderUpdateTime, 0})
 	}
-	if err := identifyPagePeers(events); err != nil {
-		return nil, err
-	}
 	return events, nil
 }
 
-// Only disambiguate fills co-observed in one response. A repeated legacy
-// identity across pages still fails the caller's pagination consistency check.
+// Rank fills across the collected pages, independently of pagination boundaries.
 func identifyPagePeers(events []Event) error {
 	groups := make(map[string][]int)
-	for i, e := range events {
+	for i := range events {
+		events[i].SameTimeIndex = 0
+		e := events[i]
 		groups[e.Key()] = append(groups[e.Key()], i)
 	}
 	for _, indexes := range groups {
 		if len(indexes) < 2 {
 			continue
 		}
-		sort.Slice(indexes, func(i, j int) bool { return events[indexes[i]].AvgPrice.LessThan(events[indexes[j]].AvgPrice) })
+		// The earlier published fill keeps the legacy key if a later fill
+		// from the same order millisecond appears in a subsequent poll.
+		// Preserve the previous price ordering for equal update times.
+		sort.Slice(indexes, func(i, j int) bool {
+			a, b := events[indexes[i]], events[indexes[j]]
+			if a.OrderUpdateTime != b.OrderUpdateTime {
+				return a.OrderUpdateTime < b.OrderUpdateTime
+			}
+			if !a.AvgPrice.Equal(b.AvgPrice) {
+				return a.AvgPrice.LessThan(b.AvgPrice)
+			}
+			return a.ExecutedQty.LessThan(b.ExecutedQty)
+		})
 		first := events[indexes[0]]
 		for rank, i := range indexes {
 			e := &events[i]
-			if e.OrderUpdateTime != first.OrderUpdateTime || e.BaseAsset != first.BaseAsset || e.QuoteAsset != first.QuoteAsset || (rank > 0 && e.AvgPrice.Equal(events[indexes[rank-1]].AvgPrice)) {
+			if e.BaseAsset != first.BaseAsset || e.QuoteAsset != first.QuoteAsset {
 				return errors.New("ambiguous lead identity within history page")
+			}
+			if rank > 0 {
+				prev := events[indexes[rank-1]]
+				if e.OrderUpdateTime == prev.OrderUpdateTime && e.AvgPrice.Equal(prev.AvgPrice) && e.ExecutedQty.Equal(prev.ExecutedQty) {
+					return errors.New("ambiguous lead identity within history page")
+				}
 			}
 			e.SameTimeIndex = rank
 		}
@@ -201,32 +217,57 @@ func identifyPagePeers(events []Event) error {
 // Snapshot requires the prior page head to remain visible before exposing any
 // events. A page shift or repeated ambiguous identity blocks the whole batch.
 func (c *Client) Snapshot(ctx context.Context, anchor string) (Snapshot, error) {
-	var out Snapshot
-	seen := map[string]bool{}
-	var first []Event
+	return c.readHistory(ctx, anchor, 0, 12)
+}
+
+// readHistory checks ordering and identifies peers before exposing any rows.
+// When pagination was needed the original first page must still be unchanged.
+func (c *Client) readHistory(ctx context.Context, anchor string, since int64, maxPages int) (Snapshot, error) {
+	var events, first []Event
 	last := int64(1<<63 - 1)
-	for n := 1; n <= 12; n++ {
+	for n := 1; n <= maxPages; n++ {
 		page, err := c.page(ctx, n)
 		if err != nil {
 			return Snapshot{}, err
 		}
 		if n == 1 {
 			first = page
-			out.Head = page[0].Fingerprint()
 		}
-		found := anchor == ""
 		for _, e := range page {
 			if e.OrderUpdateTime > last {
 				return Snapshot{}, errors.New("unordered lead history")
 			}
 			last = e.OrderUpdateTime
-			if seen[e.Key()] {
-				return Snapshot{}, errors.New("ambiguous lead identity or shifted pagination")
+		}
+		events = append(events, page...)
+		if err := identifyPagePeers(events); err != nil {
+			return Snapshot{}, err
+		}
+		found := anchor == "" && (since == 0 || last < since)
+		var anchorAt int64
+		if anchor != "" {
+			for _, e := range events {
+				if e.Fingerprint() == anchor {
+					found = true
+					anchorAt = e.OrderUpdateTime
+					break
+				}
 			}
-			seen[e.Key()] = true
-			out.Events = append(out.Events, e)
-			if e.Fingerprint() == anchor {
-				found = true
+		}
+		if found {
+			// On a full page a delayed fill may have older peers outside our
+			// window. Read through its order time before assigning it an identity.
+			if len(page) == c.PageSize {
+				floor := anchorAt
+				if since > 0 {
+					floor = since
+				}
+				for _, e := range events {
+					if e.OrderUpdateTime >= floor && e.OrderTime < last {
+						found = false
+						break
+					}
+				}
 			}
 		}
 		if found {
@@ -238,20 +279,32 @@ func (c *Client) Snapshot(ctx context.Context, anchor string) (Snapshot, error) 
 				if len(again) != len(first) {
 					return Snapshot{}, errors.New("lead page shifted")
 				}
-				for i := range again {
-					if again[i].Fingerprint() != first[i].Fingerprint() {
+				for i := range first {
+					if first[i].Fingerprint() != again[i].Fingerprint() {
 						return Snapshot{}, errors.New("lead page shifted")
 					}
 				}
 			}
-			sort.SliceStable(out.Events, func(i, j int) bool { return out.Events[i].OrderUpdateTime < out.Events[j].OrderUpdateTime })
-			return out, nil
+			head := events[0].Fingerprint()
+			if anchor != "" && len(page) == c.PageSize {
+				// Partial trailing peer groups older than the anchor are already
+				// accounted for and may not have their oldest member in this window.
+				kept := events[:0]
+				for _, e := range events {
+					if e.OrderUpdateTime >= anchorAt || e.OrderTime > last {
+						kept = append(kept, e)
+					}
+				}
+				events = kept
+			}
+			sort.SliceStable(events, func(i, j int) bool { return events[i].OrderUpdateTime < events[j].OrderUpdateTime })
+			return Snapshot{Head: head, Events: events}, nil
 		}
 		if len(page) < c.PageSize {
 			break
 		}
 	}
-	return Snapshot{}, errors.New("gap in lead history; previous anchor unavailable")
+	return Snapshot{}, errors.New("gap in lead history; requested anchor or boundary unavailable")
 }
 
 // PositionBefore reconstructs the pre-fill lead quantity from a verified flat
@@ -285,62 +338,32 @@ func (c *Client) PositionBefore(ctx context.Context, e Event) (decimal.Decimal, 
 	if closed == 0 {
 		return decimal.Zero, errors.New("no verified flat boundary for lead position")
 	}
-	var rows, first []Event
-	seen := map[string]bool{}
-	last := int64(1<<63 - 1)
-	crossed, found := false, false
-	for n := 1; n <= 24 && !crossed; n++ {
-		page, err := c.page(ctx, n)
-		if err != nil {
-			return decimal.Zero, err
-		}
-		if n == 1 {
-			first = page
-		}
-		for _, p := range page {
-			if p.OrderUpdateTime > last || seen[p.Key()] {
-				return decimal.Zero, errors.New("ambiguous lead history during position reconstruction")
-			}
-			last = p.OrderUpdateTime
-			seen[p.Key()] = true
-			if p.Fingerprint() == e.Fingerprint() {
-				found = true
-			}
-			if p.OrderUpdateTime < closed {
-				crossed = true
-			}
-			if p.Symbol != e.Symbol || p.PositionSide != e.PositionSide || p.Fingerprint() == e.Fingerprint() {
-				continue
-			}
-			if p.OrderUpdateTime == e.OrderUpdateTime || (p.OrderUpdateTime == closed && p.Opening()) {
-				return decimal.Zero, errors.New("ambiguous lead fills at position boundary")
-			}
-			if p.OrderUpdateTime > closed && p.OrderUpdateTime < e.OrderUpdateTime {
-				rows = append(rows, p)
-			}
-		}
-		if len(page) < c.PageSize {
-			break
-		}
-	}
-	if !found || !crossed {
-		return decimal.Zero, errors.New("lead fills do not cover verified flat boundary")
-	}
-	again, err := c.page(ctx, 1)
+	history, err := c.HistorySince(ctx, closed)
 	if err != nil {
 		return decimal.Zero, err
 	}
-	if len(again) != len(first) {
-		return decimal.Zero, errors.New("lead history moved during reconstruction")
-	}
-	for i := range first {
-		if again[i].Fingerprint() != first[i].Fingerprint() {
-			return decimal.Zero, errors.New("lead history moved during reconstruction")
+	var rows []Event
+	found := false
+	for _, p := range history.Events {
+		if p.Fingerprint() == e.Fingerprint() {
+			found = true
+			continue
+		}
+		if p.Symbol != e.Symbol || p.PositionSide != e.PositionSide {
+			continue
+		}
+		if p.OrderUpdateTime == e.OrderUpdateTime || (p.OrderUpdateTime == closed && p.Opening()) {
+			return decimal.Zero, errors.New("ambiguous lead fills at position boundary")
+		}
+		if p.OrderUpdateTime > closed && p.OrderUpdateTime < e.OrderUpdateTime {
+			rows = append(rows, p)
 		}
 	}
+	if !found {
+		return decimal.Zero, errors.New("lead fills do not cover verified flat boundary")
+	}
 	var net decimal.Decimal
-	for i := len(rows) - 1; i >= 0; i-- {
-		p := rows[i]
+	for _, p := range rows {
 		if p.Side != "BUY" && p.Side != "SELL" {
 			return decimal.Zero, errors.New("unknown side in lead history")
 		}
