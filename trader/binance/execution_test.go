@@ -547,3 +547,33 @@ func TestOpenOrdersPreservesProtectiveClosingFlags(t *testing.T) {
 		t.Fatal(orders)
 	}
 }
+
+func TestFlatMarketProofRequiresThreeValidEmptyReads(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		flat             bool
+	}{
+		{"flat", "", "", true}, {"active short", "positionRisk", `[{"symbol":"BTCUSDT","positionSide":"SHORT","positionAmt":"-2"}]`, false},
+		{"missing reply", "positionRisk", "null", false}, {"ordinary order", "openOrders", "[{}]", false}, {"conditional order", "openAlgoOrders", "[{}]", false}, {"malformed response", "openAlgoOrders", "invalid", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Query().Get("symbol") != "BTCUSDT" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				if tc.path != "" && strings.HasSuffix(r.URL.Path, tc.path) {
+					fmt.Fprint(w, tc.body)
+				} else {
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer srv.Close()
+			b := NewExecutionTrader("key", "secret", "")
+			b.client.BaseURL, b.client.HTTPClient = srv.URL, srv.Client()
+			err := b.VerifyFlatCopyMarket(context.Background(), "BTCUSDT")
+			if (err == nil) != tc.flat {
+				t.Fatal(err)
+			}
+		})
+	}
+}

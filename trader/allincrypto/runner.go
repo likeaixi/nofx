@@ -394,6 +394,9 @@ func (r *Runner) selectPending(s *state, next *pending) {
 	delete(s.Waiting, next.Event.Symbol)
 	s.Pending = next
 }
+
+const lostProtectiveStop = "protective order no longer active"
+
 func (r *Runner) monitorStop(ctx context.Context, s *state, key string, pos *position) error {
 	if pos.Stop == nil {
 		return errors.New("tracked position lacks protective intent")
@@ -414,7 +417,7 @@ func (r *Runner) monitorStop(ctx context.Context, s *state, key string, pos *pos
 	}
 	switch o.Status {
 	case "CANCELED", "REJECTED", "EXPIRED":
-		rescue := &pending{Symbol: pos.Symbol, Side: pos.Side, Reason: "protective order no longer active", Stage: "rescue", Event: binancecopy.Event{Symbol: key}, PreviousStop: pos.Stop}
+		rescue := &pending{Symbol: pos.Symbol, Side: pos.Side, Reason: lostProtectiveStop, Stage: "rescue", Event: binancecopy.Event{Symbol: key}, PreviousStop: pos.Stop}
 		r.selectPending(s, rescue)
 		if err = r.save(s, nil, nil); err != nil {
 			return err

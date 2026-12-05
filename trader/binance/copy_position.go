@@ -17,9 +17,12 @@ func (b *FuturesTrader) VerifyCopyPosition(ctx context.Context, symbol, side, qt
 	if err != nil {
 		return binanceReadError("verify followed position", err)
 	}
+	if rows == nil {
+		return errors.New("missing Binance position risk response")
+	}
 	found := false
 	for _, p := range rows {
-		if p.Symbol != symbol {
+		if p == nil || p.Symbol != symbol {
 			return errors.New("unexpected Binance position symbol")
 		}
 		n, err := execution.Number(p.PositionAmt)
@@ -73,4 +76,24 @@ func (b *FuturesTrader) CopyCollateral(ctx context.Context) (map[string]string, 
 		}
 	}
 	return funds, available, nil
+}
+
+// VerifyFlatCopyMarket requires fresh native reads before retiring a local lot.
+func (b *FuturesTrader) VerifyFlatCopyMarket(ctx context.Context, symbol string) error {
+	ctx = execution.WithProtectivePriority(ctx)
+	orders, err := b.client.NewListOpenOrdersService().Symbol(symbol).Do(ctx)
+	if err != nil {
+		return binanceReadError("verify open orders before reconciling flat position", err)
+	}
+	if orders == nil || len(orders) != 0 {
+		return errors.New("Binance open orders not confirmed empty")
+	}
+	algos, err := b.client.NewListOpenAlgoOrdersService().Symbol(symbol).Do(ctx)
+	if err != nil {
+		return binanceReadError("verify protective orders before reconciling flat position", err)
+	}
+	if algos == nil || len(algos) != 0 {
+		return errors.New("Binance protective orders not confirmed empty")
+	}
+	return b.VerifyCopyPosition(ctx, symbol, "", "0", 0)
 }

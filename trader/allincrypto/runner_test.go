@@ -665,3 +665,45 @@ func TestTenTimesEntryMarginIncludesFee(t *testing.T) {
 		})
 	}
 }
+
+type flatProofVenue struct {
+	*venueFixture
+	proofErr error
+}
+
+func (v *flatProofVenue) VerifyFlatCopyMarket(context.Context, string) error { return v.proofErr }
+
+func TestExternallyClosedLotRequiresFlatProof(t *testing.T) {
+	r, v, _, add := setup(t)
+	ctx := context.Background()
+	venue := &flatProofVenue{v, errors.New("conditional order still open")}
+	r.venue = venue
+	if err := r.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	add("BUY", "10")
+	if err := r.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = v.CancelExecutionOrder(ctx, v.orders[1])
+	v.held = decimal.Zero
+	if err := r.Reconcile(ctx); err == nil {
+		t.Fatal("cleared without proof")
+	}
+	s, _ := r.load()
+	if s.Pending == nil || len(s.Positions) != 1 {
+		t.Fatal("lost pending reconciliation")
+	}
+	source := s.Lead["BTCUSDT/long"]
+	venue.proofErr = nil
+	if err := r.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = r.load()
+	if len(v.orders) != 2 || len(s.Positions) != 0 || s.Pending != nil || !s.Lead["BTCUSDT/long"].Equal(source) {
+		t.Fatal("incorrect external close reconciliation")
+	}
+}

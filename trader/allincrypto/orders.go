@@ -388,6 +388,20 @@ func (r *Runner) flatten(ctx context.Context, s *state) error {
 		return errors.New("protective fills exceed owned exposure")
 	}
 	if err := r.venue.VerifyCopyPosition(ctx, pos.Symbol, pos.Side, remaining.String(), 0); err != nil {
+		// Only retire a lot from the lost-stop workflow. Unresolved market
+		// submissions and partially filled originals still require their own receipts.
+		verifier, ok := r.venue.(interface {
+			VerifyFlatCopyMarket(context.Context, string) error
+		})
+		if ok && remaining.IsPositive() && p.Stage == "rescue" && p.Reason == lostProtectiveStop && p.Original == nil && p.FaultStop == nil && p.MarketFill == nil && p.Order.ClientID == "" && p.Order.OrderID == "" && p.Outstanding.IsZero() && p.PreviousStop != nil && s.Waiting[p.Event.Symbol] == nil {
+			if proofErr := verifier.VerifyFlatCopyMarket(ctx, pos.Symbol); proofErr != nil {
+				return fmt.Errorf("position ownership changed during stop reconciliation: %w", proofErr)
+			}
+			delete(s.Positions, p.Event.Symbol)
+			s.Pending = nil
+			reason := fmt.Sprintf("exchange confirmed flat with no open orders; reconciled local %s position of %s", pos.Side, pos.Local)
+			return r.save(s, nil, r.record(p, reason, true))
+		}
 		return errors.New("position ownership changed during stop reconciliation")
 	}
 	pos.Local = remaining
