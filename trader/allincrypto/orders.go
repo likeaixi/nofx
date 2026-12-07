@@ -332,6 +332,39 @@ func (r *Runner) advance(ctx context.Context, s *state, receipt *execution.Order
 	}
 	return r.submit(ctx, s)
 }
+
+// A flat snapshot alone cannot resolve a market submission or a stop
+// whose creation timed out. Look up those identities before dropping them.
+func (r *Runner) verifyRescueOrdersTerminal(ctx context.Context, p *pending) error {
+	checked := map[string]bool{}
+	for _, order := range []*execution.Order{p.Original, p.FaultStop, &p.Order} {
+		if order == nil {
+			continue
+		}
+		if order.ClientID == "" && order.OrderID == "" {
+			if order == &p.Order && order.Role == "" {
+				continue
+			}
+			return errors.New("rescue order identity missing")
+		}
+		key := order.ClientID + "/" + order.OrderID
+		if checked[key] {
+			continue
+		}
+		latest, err := r.lookup(ctx, *order)
+		if err != nil {
+			return fmt.Errorf("verify outstanding rescue order before reconciliation: %w", err)
+		}
+		switch latest.Status {
+		case "FILLED", "CANCELED", "EXPIRED", "REJECTED":
+			checked[key] = true
+		default:
+			return fmt.Errorf("rescue order still unresolved: %s", latest.Status)
+		}
+	}
+	return nil
+}
+
 func (r *Runner) flatten(ctx context.Context, s *state) error {
 	p := s.Pending
 	pos := s.Positions[p.Event.Symbol]
@@ -388,12 +421,15 @@ func (r *Runner) flatten(ctx context.Context, s *state) error {
 		return errors.New("protective fills exceed owned exposure")
 	}
 	if err := r.venue.VerifyCopyPosition(ctx, pos.Symbol, pos.Side, remaining.String(), 0); err != nil {
-		// Only retire a lot from the lost-stop workflow. Unresolved market
-		// submissions and partially filled originals still require their own receipts.
+		// Scope the proof to this contract. Other positions on the account
+		// can belong to the user. Never retire an unresolved order intent.
 		verifier, ok := r.venue.(interface {
 			VerifyFlatCopyMarket(context.Context, string) error
 		})
-		if ok && remaining.IsPositive() && p.Stage == "rescue" && p.Reason == lostProtectiveStop && p.Original == nil && p.FaultStop == nil && p.MarketFill == nil && p.Order.ClientID == "" && p.Order.OrderID == "" && p.Outstanding.IsZero() && p.PreviousStop != nil && s.Waiting[p.Event.Symbol] == nil {
+		if ok && remaining.IsPositive() && p.Stage == "rescue" && s.Waiting[p.Event.Symbol] == nil {
+			if err := r.verifyRescueOrdersTerminal(ctx, p); err != nil {
+				return err
+			}
 			if proofErr := verifier.VerifyFlatCopyMarket(ctx, pos.Symbol); proofErr != nil {
 				return fmt.Errorf("position ownership changed during stop reconciliation: %w", proofErr)
 			}

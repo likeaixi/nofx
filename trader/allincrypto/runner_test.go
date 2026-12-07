@@ -707,3 +707,46 @@ func TestExternallyClosedLotRequiresFlatProof(t *testing.T) {
 		t.Fatal("incorrect external close reconciliation")
 	}
 }
+
+func TestExternallyFlatDuringRetryCloseRescue(t *testing.T) {
+	r, v, _, add := setup(t)
+	ctx := context.Background()
+	r.venue = &flatProofVenue{v, nil}
+	if err := r.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	add("BUY", "10")
+	if err := r.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v.stale = true
+	add("SELL", "3")
+	if err := r.Poll(ctx); err == nil {
+		t.Fatal("expected deferred reduction")
+	}
+	v.held = decimal.Zero
+	_ = v.CancelExecutionOrder(ctx, v.orders[1])
+	count := len(v.orders)
+	if err := r.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := r.load()
+	if len(s.Positions) != 0 || s.Pending != nil || len(v.orders) != count {
+		t.Fatal("flat retry-close failed to reconcile without another order")
+	}
+}
+
+func TestFlatRescueRetainsUnsettledOrders(t *testing.T) {
+	r, v, _, _ := setup(t)
+	ctx := context.Background()
+	o := execution.Order{ClientID: "old-stop", Role: "sl"}
+	for _, p := range []*pending{{FaultStop: &o}, {Original: &o}, {Order: o}, {Original: &execution.Order{}}} {
+		if err := r.verifyRescueOrdersTerminal(ctx, p); err == nil {
+			t.Fatal("allowed unresolved intent")
+		}
+	}
+	_ = v.CancelExecutionOrder(ctx, o)
+	if err := r.verifyRescueOrdersTerminal(ctx, &pending{FaultStop: &o, Order: o}); err != nil {
+		t.Fatal(err)
+	}
+}
