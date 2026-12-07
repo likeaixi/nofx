@@ -1,0 +1,17 @@
+[Unit]
+Description=NOFX Feishu source fill notifications
+After=network-online.target
+
+[Service]
+User=ubuntu
+StateDirectory=nofx-feishu-source
+WorkingDirectory=/var/lib/nofx-feishu-source
+EnvironmentFile=/etc/nofx-feishu-source.env
+ExecStart=/usr/bin/python3 /usr/local/lib/nofx-feishu/source.py
+Restart=always
+RestartSec=30
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
