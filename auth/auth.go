@@ -42,15 +42,16 @@ func GenerateJWT(userID, email string, authVersion int64) (string, error) {
 	if len(JWTSecret) == 0 || userID == "" {
 		return "", fmt.Errorf("JWT secret and user ID are required")
 	}
+	now := time.Now()
 	claims := Claims{
 		UserID:      userID,
 		Email:       email,
 		AuthVersion: authVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)), // Expires in 24 hours
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			NotBefore: jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(30 * 24 * time.Hour)),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
 			Issuer:    "nofxAI",
 		},
 	}

@@ -19,6 +19,9 @@ func TestSecurityJWTValidation(t *testing.T) {
 	if err != nil || claims.AuthVersion != 7 || claims.ID == "" {
 		t.Fatalf("claims=%+v err=%v", claims, err)
 	}
+	if got := claims.ExpiresAt.Sub(claims.IssuedAt.Time); got != 30*24*time.Hour {
+		t.Fatalf("login token lifetime = %v, want 30 days", got)
+	}
 	for _, kind := range []string{"wrong-algorithm", "wrong-issuer", "missing-expiry", "expired", "missing-user", "missing-id", "negative-version"} {
 		t.Run(kind, func(t *testing.T) {
 			c := *claims
