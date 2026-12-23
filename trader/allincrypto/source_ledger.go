@@ -59,6 +59,7 @@ func (r *Runner) bootstrapSourceLedger(ctx context.Context, s *state) error {
 		return errors.New("empty source baseline history")
 	}
 	s.Lead = map[string]decimal.Decimal{}
+	s.LeadPrices = map[string]sourcePrices{}
 	s.Last = map[string]binancecopy.Event{}
 	s.LedgerLast = map[string]binancecopy.Event{}
 	s.LedgerBaseline = baseline
@@ -111,9 +112,31 @@ func (r *Runner) applySourceFill(s *state, e binancecopy.Event) error {
 	if after.IsNegative() {
 		return errors.New("lead reduction exceeds source ledger position")
 	}
-	raw, err := json.Marshal(e)
+	if s.LeadPrices == nil {
+		s.LeadPrices = map[string]sourcePrices{}
+	}
+	prices := s.LeadPrices[k]
+	if before.IsZero() {
+		prices = sourcePrices{First: e.AvgPrice, Average: e.AvgPrice}
+	} else if e.Opening() && prices.Average.IsPositive() {
+		cost := before.Mul(prices.Average).Add(e.ExecutedQty.Mul(e.AvgPrice))
+		prices.Average = cost.DivRound(after, 20)
+	}
+	if e.Opening() && !e.AvgPrice.IsPositive() {
+		prices = sourcePrices{}
+	}
+	// Keep the pre-close prices on the closing event for delayed notifications.
+	raw, err := json.Marshal(struct {
+		binancecopy.Event
+		SourcePrices sourcePrices
+	}{e, prices})
 	if err != nil {
 		return err
+	}
+	if after.IsZero() {
+		delete(s.LeadPrices, k)
+	} else {
+		s.LeadPrices[k] = prices
 	}
 	s.LedgerSequence++
 	s.ledgerWrites = append(s.ledgerWrites, sourceLedgerEntry{Sequence: s.LedgerSequence, OrderUpdateTime: e.OrderUpdateTime, TraderID: r.id, Key: e.Key(), Fingerprint: e.Fingerprint(), EventJSON: string(raw), Before: before.String(), After: after.String(), Baseline: s.LedgerBaseline})
@@ -171,4 +194,21 @@ func (r *Runner) sourceLedgerBacklog(s *state) (binancecopy.Snapshot, error) {
 		out.Events = append(out.Events, e)
 	}
 	return out, nil
+}
+
+type sourcePrices struct {
+	First, Average decimal.Decimal
+}
+
+// Older checkpoints have quantities only. Replay into isolated state so
+// reporting never consumes signals or changes execution quantities.
+func (r *Runner) restoreLeadPrices(s *state) {
+	var rows []sourceLedgerEntry
+	if err := r.db.Where("trader_id = ? AND baseline = ? AND sequence <= ?", r.id, s.LedgerBaseline, s.LedgerSequence).
+		Order("sequence ASC").Find(&rows).Error; err != nil || int64(len(rows)) != s.LedgerSequence {
+		return
+	}
+	if replay, _ := r.replaySourceLedger(s, rows); replay != nil {
+		s.LeadPrices = replay.LeadPrices
+	}
 }

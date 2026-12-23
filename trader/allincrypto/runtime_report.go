@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"nofx/provider/binancecopy"
 	"nofx/store"
 )
 
@@ -64,54 +65,32 @@ func (r *Runner) RecordRuntimeStatus(checkErr error, stopping bool) error {
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			logs = append(logs, fmt.Sprintf("源账本仓位：%s = %s（非机器人实际持仓）", key, s.Lead[key]))
-		}
-	}
-	// Keep the latest actual signal outcome visible even after many heartbeats.
-	var recent store.DecisionRecordDB
-	query := r.db.Where("trader_id = ? AND decisions LIKE ?", r.id, `%"action":"allincrypto"%`)
-	if s.PeriodDecisionFloor > 0 {
-		query = query.Where("id > ?", s.PeriodDecisionFloor)
-	}
-	q := query.Order("id desc").Limit(1).Find(&recent)
-	if q.Error != nil {
-		return q.Error
-	}
-	if q.RowsAffected > 0 {
-		var actions []store.DecisionAction
-		var eventLogs []string
-		if err := json.Unmarshal([]byte(recent.Decisions), &actions); err != nil {
-			return err
-		}
-		if err := json.Unmarshal([]byte(recent.ExecutionLog), &eventLogs); err != nil {
-			return err
-		}
-		outcome := "已记录"
-		if len(actions) > 0 && actions[0].Skipped {
-			outcome = "跳过或未完成"
-		}
-		logs = append(logs, "最近信号结果（"+recent.Timestamp.UTC().Format(time.RFC3339)+"）："+outcome)
-		hasSignalMetadata := false
-		for _, line := range eventLogs {
-			if strings.HasPrefix(line, "源信号：") {
-				hasSignalMetadata = true
-				break
-			}
-		}
-		if !hasSignalMetadata {
-			// Older skipped records omitted action.Symbol and all signal context
-			// from their visible logs, but retained the source event in the detail.
-			var historical pending
-			if json.Unmarshal([]byte(recent.DecisionJSON), &historical) == nil && historical.Event.Symbol != "" {
-				target := historical.Symbol
-				if target == "" {
-					target = "未记录（未核实映射）"
+			line := fmt.Sprintf("源账本仓位：%s = %s（非机器人实际持仓）", key, s.Lead[key])
+			if s.Lead[key].IsPositive() {
+				if prices := s.LeadPrices[key]; prices.Average.IsPositive() {
+					line += fmt.Sprintf("；首次开仓价 %s；持仓均价 %s", prices.First, prices.Average.Round(12))
+				} else {
+					line += "；开仓价暂不可用"
 				}
-				logs = append(logs, fmt.Sprintf("源信号：%s %s %s；目标交易所（当前配置）：%s；历史目标合约：%s", historical.Event.Symbol, historical.Event.PositionSide, historical.Event.Side, r.venue.Venue(), target))
 			}
+			logs = append(logs, line)
 		}
-		logs = append(logs, eventLogs...)
+	} else {
+		logs = append(logs, "无全组合零仓位基线，按合约和方向核验历史平仓。未核实的仓位不按零计算，成交价不代表持仓均价。")
+		keys := make([]string, 0, len(s.Lead))
+		for k := range s.Lead {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			logs = append(logs, fmt.Sprintf("源仓位推算：%s = %s（非机器人实际持仓）", k, s.Lead[k]))
+		}
 	}
+	recent, err := r.recentCopyActivity(s)
+	if err != nil {
+		return err
+	}
+	logs = append(logs, recent...)
 	message := ""
 	if checkErr != nil {
 		message = checkErr.Error()
@@ -125,4 +104,85 @@ func (r *Runner) RecordRuntimeStatus(checkErr error, stopping bool) error {
 	}
 	s.LastRuntimeReportAt = now
 	return r.save(s, nil, rec)
+}
+
+// A single source fill may have several execution steps. Only show its latest
+// result. Local reconciliation has no source fill and belongs on a separate line.
+func (r *Runner) recentCopyActivity(s *state) ([]string, error) {
+	var rows []store.DecisionRecordDB
+	err := r.db.Select("timestamp, decisions, decision_json").
+		Where("trader_id = ? AND id > ? AND decisions LIKE ?", r.id, s.PeriodDecisionFloor, `%"action":"allincrypto"%`).
+		Order("id desc").Limit(64).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	var logs []string
+	seen := map[string]bool{}
+	for i, row := range rows {
+		var p pending
+		var actions []store.DecisionAction
+		if json.Unmarshal([]byte(row.DecisionJSON), &p) != nil || json.Unmarshal([]byte(row.Decisions), &actions) != nil || len(actions) == 0 {
+			continue
+		}
+		a := actions[0]
+		e := p.Event
+		if !isSourceTrade(e) {
+			if i == 0 {
+				logs = append(logs, fmt.Sprintf("最近跟单操作（%s）：%s %s", row.Timestamp.UTC().Format(time.RFC3339), a.Symbol, a.Reasoning))
+			}
+			continue
+		}
+		if seen[e.Key()] {
+			continue
+		}
+		seen[e.Key()] = true
+		result := "已记录"
+		if a.Skipped {
+			result = "跳过或未完成"
+		} else if a.Reasoning == "followed source fill" {
+			result = "已跟单"
+		}
+		reason := a.Reasoning
+		if reason == "" {
+			reason = a.SkipReason
+		}
+		switch {
+		case reason == "target position or pending orders conflict with tracked exposure":
+			reason = "目标交易所持仓数量或挂单数与机器人记录不一致"
+		case reason == "followed source fill":
+			reason = "已完成本笔跟单"
+		case strings.Contains(reason, "no verified flat boundary"):
+			reason = "未找到该合约同方向的历史全平记录，无法核实源仓位"
+		case reason == "quantity outside target market size limits":
+			reason = "折算后不符合交易所数量或名义金额限制"
+			if p.Notional.IsPositive() {
+				reason += fmt.Sprintf("（折算名义金额 %s）", p.Notional.Round(6))
+			}
+		}
+		target := p.Symbol
+		if target == "" {
+			target = "未核实映射"
+		}
+		logs = append(logs, fmt.Sprintf("%s；目标交易所（当前配置）：%s；目标合约：%s；跟单结果（%s）：%s；原因：%s",
+			sourceTradeLine(e), r.venue.Venue(), target, row.Timestamp.UTC().Format(time.RFC3339), result, reason))
+		if len(seen) == 3 {
+			break
+		}
+	}
+	return logs, nil
+}
+
+func isSourceTrade(e binancecopy.Event) bool {
+	return e.Symbol != "" && e.OrderUpdateTime > 0 && e.ExecutedQty.IsPositive() && e.AvgPrice.IsPositive()
+}
+
+func sourceTradeLine(e binancecopy.Event) string {
+	kind := "方向未核实"
+	if (e.PositionSide == "LONG" || e.PositionSide == "SHORT") && (e.Side == "BUY" || e.Side == "SELL") {
+		kind = "减仓/平仓"
+		if e.Opening() {
+			kind = "开仓/加仓"
+		}
+	}
+	return fmt.Sprintf("源信号：%s %s %s（%s）；成交价 %s；成交量 %s；订单更新时间 %s", e.Symbol, e.PositionSide, e.Side, kind, e.AvgPrice, e.ExecutedQty, time.UnixMilli(e.OrderUpdateTime).UTC().Format(time.RFC3339))
 }

@@ -37,36 +37,7 @@ func (r *Runner) sharedSourceHistory(ctx context.Context, baseline int64) (binan
 			if err := tx.Where("trader_id = ?", row.TraderID).Order("sequence ASC").Find(&entries).Error; err != nil {
 				return err
 			}
-			if int64(len(entries)) != donor.LedgerSequence {
-				continue
-			}
-			replay := &state{LedgerBaseline: baseline, Lead: map[string]decimal.Decimal{}, LedgerLast: map[string]binancecopy.Event{}}
-			events := make([]binancecopy.Event, 0, len(entries))
-			valid := true
-			seen := map[string]bool{}
-			last := int64(0)
-			for i, entry := range entries {
-				var e binancecopy.Event
-				if json.Unmarshal([]byte(entry.EventJSON), &e) != nil || e.OrderUpdateTime < baseline || entry.Sequence != int64(i+1) || entry.Baseline != baseline || entry.Key != e.Key() || entry.Fingerprint != e.Fingerprint() || entry.OrderUpdateTime != e.OrderUpdateTime || seen[e.Key()] || e.OrderUpdateTime < last {
-					valid = false
-					break
-				}
-				seen[e.Key()] = true
-				last = e.OrderUpdateTime
-				if r.applySourceFill(replay, e) != nil {
-					valid = false
-					break
-				}
-				rebuilt := replay.ledgerWrites[len(replay.ledgerWrites)-1]
-				if rebuilt.Before != entry.Before || rebuilt.After != entry.After {
-					valid = false
-					break
-				}
-				events = append(events, e)
-			}
-			if !valid || len(events) == 0 || events[len(events)-1].Fingerprint() != donor.LedgerHead || !equalSourcePositions(replay.Lead, donor.Lead) || !reflect.DeepEqual(replay.LedgerLast, donor.LedgerLast) {
-				continue
-			}
+			_, events := r.replaySourceLedger(&donor, entries)
 			if len(events) > len(history.Events) {
 				history = binancecopy.Snapshot{Head: donor.LedgerHead, Events: events}
 			}
@@ -132,4 +103,40 @@ func equalSourcePositions(a, b map[string]decimal.Decimal) bool {
 		}
 	}
 	return true
+}
+
+// Validate historical rows before reusing their events or derived prices.
+func (r *Runner) replaySourceLedger(donor *state, entries []sourceLedgerEntry) (*state, []binancecopy.Event) {
+	if int64(len(entries)) != donor.LedgerSequence {
+		return nil, nil
+	}
+	replay := &state{LedgerBaseline: donor.LedgerBaseline, Lead: map[string]decimal.Decimal{}, LedgerLast: map[string]binancecopy.Event{}}
+	events := make([]binancecopy.Event, 0, len(entries))
+	valid := true
+	seen := map[string]bool{}
+	last := int64(0)
+	for i, entry := range entries {
+		var e binancecopy.Event
+		if json.Unmarshal([]byte(entry.EventJSON), &e) != nil || e.OrderUpdateTime < donor.LedgerBaseline || entry.Sequence != int64(i+1) || entry.Baseline != donor.LedgerBaseline || entry.Key != e.Key() || entry.Fingerprint != e.Fingerprint() || entry.OrderUpdateTime != e.OrderUpdateTime || seen[e.Key()] || e.OrderUpdateTime < last {
+			valid = false
+			break
+		}
+		seen[e.Key()] = true
+		last = e.OrderUpdateTime
+		if r.applySourceFill(replay, e) != nil {
+			valid = false
+			break
+		}
+		rebuilt := replay.ledgerWrites[len(replay.ledgerWrites)-1]
+		if rebuilt.Before != entry.Before || rebuilt.After != entry.After {
+			valid = false
+			break
+		}
+		events = append(events, e)
+	}
+	if !valid || len(events) == 0 || events[len(events)-1].Fingerprint() != donor.LedgerHead || !equalSourcePositions(replay.Lead, donor.Lead) || !reflect.DeepEqual(replay.LedgerLast, donor.LedgerLast) {
+		return nil, nil
+	}
+
+	return replay, events
 }

@@ -161,6 +161,23 @@ func TestConfirmedLedgerActualNovember20Fills(t *testing.T) {
 	if err = r.db.Find(&entries).Error; err != nil {
 		t.Fatal(err)
 	}
+	prices := s.LeadPrices["ZECUSDT/short"]
+	if len(s.LeadPrices) != 1 || prices.First.String() != "766.14783" || prices.Average.Round(8).String() != "741.55080088" {
+		t.Fatal(s.LeadPrices)
+	}
+	// Simulate a checkpoint written before prices were tracked.
+	s.LeadPrices = nil
+	if err := r.save(s, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := r.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := restored.LeadPrices["ZECUSDT/short"]
+	if !got.Average.Equal(prices.Average) || !got.First.Equal(prices.First) || len(restored.ledgerWrites) != 0 {
+		t.Fatal(restored.LeadPrices)
+	}
 	if len(entries) != 26 {
 		t.Fatal("expected all 26 source fills", len(entries))
 	}
@@ -383,5 +400,37 @@ func TestSharedBootstrapRejectsMissingJournalAndRevisedOverlap(t *testing.T) {
 func TestSharedPositionComparisonUsesNumericEquality(t *testing.T) {
 	if !equalSourcePositions(map[string]decimal.Decimal{"BTC": decimal.RequireFromString("0.00")}, map[string]decimal.Decimal{"BTC": decimal.Zero}) {
 		t.Fatal("decimal scales must not invalidate durable history")
+	}
+}
+
+func TestLeadPricesAfterReductionAndReopen(t *testing.T) {
+	r, _, src, add := setup(t)
+	s, err := r.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct{ side, qty, price, first, average string }{
+		{"BUY", "3", "100", "100", "100"},
+		{"SELL", "2", "110", "100", "100"},
+		{"BUY", "3", "120", "100", "115"},
+		{"SELL", "4", "90", "100", "115"},
+		{"BUY", "2", "130", "130", "130"},
+	} {
+		add(step.side, step.qty)
+		e := src.events[i+1]
+		e.AvgPrice = decimal.RequireFromString(step.price)
+		if err := r.applySourceFill(s, e); err != nil {
+			t.Fatal(err)
+		}
+		var row struct{ SourcePrices sourcePrices }
+		if err := json.Unmarshal([]byte(s.ledgerWrites[i].EventJSON), &row); err != nil {
+			t.Fatal(err)
+		}
+		if row.SourcePrices.First.String() != step.first || row.SourcePrices.Average.String() != step.average {
+			t.Fatalf("step %d: %+v", i, row)
+		}
+		if s.Lead["BTCUSDT/long"].IsZero() && len(s.LeadPrices) != 0 {
+			t.Fatal("closed prices retained")
+		}
 	}
 }

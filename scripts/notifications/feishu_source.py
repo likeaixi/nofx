@@ -72,8 +72,16 @@ def message(raw, before, after, stamp, equity=None):
     when = datetime.fromtimestamp(stamp / 1000, ZONE).strftime("%Y-%m-%d %H:%M:%S")
     icon = {"开仓": "🆕", "加仓": "➕", "减仓": "➖", "平仓": "🏁"}[action]
     unit = event.get("BaseAsset") or event["Symbol"].removesuffix("USDT")
+    prices = event.get("SourcePrices") or {}
+    entry = ""
+    if prices and Decimal(str(prices["Average"])) > 0:
+        first = Decimal(str(prices["First"]))
+        average = Decimal(str(prices["Average"])).quantize(Decimal("1e-12")).normalize()
+        label_avg = "平仓前均价" if new == 0 else "持仓均价"
+        entry = f"首次开仓价 {first:,f} · {label_avg} {average:,f} USDT\n"
     return (f"{icon} 熬鹰 · {event['Symbol']}｜{side}单{action}\n"
             f"成交 {qty:,f} {unit} × {Decimal(str(event['AvgPrice'])):,f} USDT\n"
+            f"{entry}"
             f"名义额 {value:,.2f} USDT · {fund_share}\n"
             f"仓位 {old:,f} → {new:,f} {unit} · {label} {share}\n"
             f"🕒 {when} 北京时间")

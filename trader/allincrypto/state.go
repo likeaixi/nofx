@@ -73,6 +73,7 @@ type state struct {
 	Waiting             map[string]*pending
 	Last                map[string]binancecopy.Event
 	SourceFault         string
+	LeadPrices          map[string]sourcePrices
 	Lead                map[string]decimal.Decimal
 	Head                string
 	Baseline            int64
@@ -130,6 +131,9 @@ func (r *Runner) load() (*state, error) {
 	}
 	if s.Lead == nil {
 		s.Lead = map[string]decimal.Decimal{}
+	}
+	if s.LedgerBaseline > 0 && s.LeadPrices == nil {
+		r.restoreLeadPrices(&s)
 	}
 	s.revision = row.Revision
 	return &s, nil
@@ -198,7 +202,12 @@ func (r *Runner) record(p *pending, reason string, success bool) *store.Decision
 			action.StopLoss, _ = sl.Float64()
 		}
 	}
-	return &store.DecisionRecord{TraderID: r.id, Timestamp: time.Now().UTC(), DecisionJSON: string(detail), ExecutionLog: []string{fmt.Sprintf("源信号：%s %s %s；目标交易所：%s；目标合约：%s", p.Event.Symbol, p.Event.PositionSide, p.Event.Side, r.venue.Venue(), symbol), "结果：" + outcome + "；原因：" + reason}, Success: success, Decisions: []store.DecisionAction{action}}
+	line := "跟单操作"
+	if isSourceTrade(p.Event) {
+		line = sourceTradeLine(p.Event)
+	}
+	line += fmt.Sprintf("；目标交易所：%s；目标合约：%s", r.venue.Venue(), symbol)
+	return &store.DecisionRecord{TraderID: r.id, Timestamp: time.Now().UTC(), DecisionJSON: string(detail), ExecutionLog: []string{line, "结果：" + outcome + "；原因：" + reason}, Success: success, Decisions: []store.DecisionAction{action}}
 }
 
 // Outstanding is a read-only guard for administrative changes. Unknown orders
